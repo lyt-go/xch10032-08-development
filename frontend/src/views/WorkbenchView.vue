@@ -15,6 +15,8 @@
       </div>
     </header>
 
+    <PollutionWorkflowPanel v-if="meta.key === 'pollution_event'" />
+
     <div class="stat-row">
       <article v-for="item in stats" :key="item.label" class="stat-card">
         <span class="stat-label">{{ item.label }}</span>
@@ -96,6 +98,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 
+import PollutionWorkflowPanel from './PollutionWorkflowPanel.vue'
 import {
   createEntry,
   downloadEntries,

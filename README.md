@@ -75,3 +75,65 @@ npm run dev
 - 各模块的校验和状态流转位于对应的服务文件中。
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
+
+## 污染事件：分段处置结案 + 流域调查交界联动
+
+污染事件 `pollution_event` 在原有「整案结案」之外新增**分段处置结案**能力，
+核心实现位于 `backend/app/services/pollution_workflow.py`（领域引擎），
+语义化路由位于 `backend/app/routers/pollution_workflow.py`，
+前端面板位于 `frontend/src/views/PollutionWorkflowPanel.vue`（打开「污染事件」模块即显示）。
+
+标准叙事场景已作为种子数据内置（`backend/app/seed.py`，事件 `POLL-2026-009` / id=9）：
+
+- 受影响河段拆为 `east 东段`（10:00 已解除，消除凭证 `XZ-POLL-2026-009-EAST-20261206-1000`
+  永久保留签收时原河段范围快照 `scope_snapshot`）、`west 西段`（处置中）、`junction 交界处`（核查中）。
+- 调查员持有整个东段的复查旧单 `basin_survey#9`（`OLD-EAST-REVIEW-20261205-01`，channel=`old_order`）。
+
+关键业务规则：
+
+1. 值班员按分段分别解除，每段签发一张消除凭证/处置回执；凭证范围是签收时刻快照，
+   后续调查覆盖回写不改写凭证，旧凭据始终可查（`GET /api/pollution_event/9/receipts/1`）。
+2. 调查单提交报告时，引擎从已签发回执推导**尚未覆盖的河段**（跨全部调查单与复核回写比对），
+   并把补充结果挂到对应回执的 `linked_survey_ids`。
+3. `复核通过`后把实际覆盖范围回写到事件 `workflow.survey_coverage`，并追加日志
+   「触发污染事件继续处理未结项」。
+4. 同一事件 + 同一交界结论键（`conclusion_key`）的旧单补报与工作台新入口调查
+   **只合并为一项当前跟进**（`workflow.follow_ups`），来源可有多份。
+5. 结案闸门：存在未解除的 reach 分段（如西段）或未办结的交界跟进时，
+   `结案归档` / `POST /api/pollution_event/{id}/case-close` 返回 `{ok:false}`，整案不显示已结案。
+6. 「下一笔处置」核对（`核对交界` 动作或 `/reconcile-junction`）逐份评估
+   提交、复核、覆盖交界处、结论一致与跟进直连关系：合格且最权威的一份判定
+   `closer` 核销待办（默认是工作台第二入口开办、专责交界处且复核回写的新单），
+   旧单补报判定 `returned`（转回东段旧单卷），条件不足的结果判定 `continued`（接续处理）。
+
+主要 HTTP 入口（通用动作接口也支持，请求体可带 `values` 或把参数放顶层）：
+
+```text
+GET  /api/pollution-workflow/scenario                     标准场景聚合快照
+POST /api/pollution-workflow/bootstrap   {"reset": true}    幂等引导 / 复位标准场景
+GET  /api/pollution_event/9/workflow                     分段/凭证/跟进/日志/闸门全量状态
+GET  /api/pollution_event/9/segments | /receipts | /follow-ups | /logs
+POST /api/pollution_event/9/segments/{seg_id}/eliminate   值班员分段解除（签凭证）
+POST /api/pollution_event/9/segments/{seg_id}/progress   推进分段处置
+POST /api/pollution_event/9/case-close                   分段闸门下的整案结案
+POST /api/pollution_event/9/junction/new-investigation     工作台另一入口开办新交界处调查
+POST /api/pollution_event/9/reconcile-junction            下一笔处置：核对交界待办
+POST /api/basin_survey/9/submit-supplement               用旧单提交交界补报
+POST /api/basin_survey/{survey_id}/review                复核通过/退回并回写覆盖
+
+# 等价的通用动作调用（action 使用中文动作名，结构化参数放 values）：
+POST /api/pollution_event/9/actions   {"action":"分段解除","values":{"segment_key":"west"}}
+POST /api/pollution_event/9/actions   {"action":"核对交界","values":{"operator":"值班员"}}
+POST /api/basin_survey/9/actions       {"action":"提交报告","values":{"conclusion_key":"JUNCTION-CONCL-01", ...}}
+POST /api/basin_survey/10/actions    {"action":"复核通过","values":{"coverage_keys":["junction"]}}
+```
+
+复验脚本（仅用 Python 标准库，按任务叙述顺序复演并断言 66 项不变量）：
+
+```bash
+cd backend
+WORKBENCH_DB=/tmp/wb-verify.sqlite3 .venv/bin/uvicorn app.main:app --port 8012 &
+.venv/bin/python scripts/verify_segmented_scenario.py http://127.0.0.1:8012
+.venv/bin/python tests/test_segmented_workflow.py   # 引擎层 10 个测试
+```
+
